@@ -49,6 +49,47 @@ def test_waits_for_required_checks(
     merge.assert_called_once_with(ready.head)
 
 
+def test_waits_for_github_to_report_the_pushed_head(
+    ready: landing.PullRequestStatus, sleep: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Right after a push GitHub can still report the previous head, which
+    # conflicts with the target once the PR below it landed as a squash.
+    stale = replace(ready, head="b" * 40, mergeable="CONFLICTING", merge_state="DIRTY")
+    states = [stale, stale, ready, replace(ready, state="MERGED")]
+    monkeypatch.setattr(landing, "get_pr_status", Mock(side_effect=states))
+    checks = Mock(return_value=[])
+    monkeypatch.setattr(landing, "pending_required_checks", checks)
+    merge = Mock()
+    landing.land_when_ready(PR, "main", merge, wait=3, retries=2, head=ready.head)
+    merge.assert_called_once_with(ready.head)
+    checks.assert_called_once_with(PR)
+    assert sleep.call_count == 2
+
+
+def test_the_wait_for_the_pushed_head_is_bounded(
+    ready: landing.PullRequestStatus, sleep: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale = replace(ready, head="b" * 40)
+    monkeypatch.setattr(landing, "get_pr_status", Mock(return_value=stale))
+    merge = Mock()
+    with pytest.raises(landing.LandingError, match="pushed head aaaaaaaaaaaa"):
+        landing.land_when_ready(PR, "main", merge, wait=1, retries=1, head=ready.head)
+    merge.assert_not_called()
+    sleep.assert_called_once_with(1)
+
+
+def test_a_closed_pr_stops_the_wait_for_its_pushed_head(
+    ready: landing.PullRequestStatus, sleep: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed = replace(ready, head="b" * 40, state="CLOSED")
+    monkeypatch.setattr(landing, "get_pr_status", Mock(return_value=closed))
+    merge = Mock()
+    with pytest.raises(landing.LandingError, match="CLOSED"):
+        landing.land_when_ready(PR, "main", merge, wait=1, retries=5, head=ready.head)
+    merge.assert_not_called()
+    sleep.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
