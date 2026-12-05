@@ -68,7 +68,7 @@ def test_resume_after_partial_landing(monkeypatch: pytest.MonkeyPatch) -> None:
         cli, "run_shell_command", Mock(return_value=CompletedProcess([], 0))
     )
     monkeypatch.setattr(cli, "branch_exists", Mock(return_value=False))
-    rebase = Mock()
+    rebase = Mock(return_value="a" * 40)
     monkeypatch.setattr(cli, "rebase_pr", rebase)
     monkeypatch.setattr(cli, "merge_pr", merge)
     monkeypatch.setattr(landing, "get_pr_status", status)
@@ -100,7 +100,8 @@ def record_landing_events(
     monkeypatch: pytest.MonkeyPatch, stack: list[cli.StackEntry]
 ) -> list[tuple[str, str]]:
     """Mock git and GitHub for a landing command; return the list its base
-    changes, head pushes and merges are appended to, in order."""
+    changes, head pushes and merges are appended to, in order. Every pushed
+    head is ``"a" * 40``."""
     events: list[tuple[str, str]] = []
 
     def run(command: list[str], **kwargs: object) -> CompletedProcess[bytes]:
@@ -109,8 +110,9 @@ def record_landing_events(
             events.append(("retarget", command[3]))
         return CompletedProcess(command, 0)
 
-    def rebase(e: cli.StackEntry, **kwargs: object) -> None:
+    def rebase(e: cli.StackEntry, **kwargs: object) -> str:
         events.append(("push", e.pr))
+        return "a" * 40
 
     monkeypatch.setattr(cli, "get_current_branch_name", lambda: "feature")
     monkeypatch.setattr(cli, "should_update_local_base", Mock(return_value=False))
@@ -177,6 +179,47 @@ def test_land_all_retargets_a_pr_before_pushing_its_rebased_head(
     ]
 
 
+def test_land_all_merges_a_rebased_pr_once_github_reports_its_pushed_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Right after the push GitHub still reports the previous head, which
+    # conflicts with the target (it holds the PR below, which landed as a
+    # squash): land-all waits instead of stopping on that conflict or asking
+    # GitHub to merge the previous head.
+    stack = [stack_entry(1), stack_entry(2)]
+    events = record_landing_events(monkeypatch, stack)
+    stale_reports = {stack[1].pr: 1}
+    merged: dict[str, str] = {}
+
+    def status(pr: str) -> landing.PullRequestStatus:
+        stale = stale_reports.get(pr, 0) > 0
+        if stale:
+            stale_reports[pr] -= 1
+        return landing.PullRequestStatus(
+            state="MERGED" if pr in merged else "OPEN",
+            head="b" * 40 if stale else "a" * 40,
+            base="main",
+            mergeable="CONFLICTING" if stale else "MERGEABLE",
+            merge_state="DIRTY" if stale else "CLEAN",
+            review="APPROVED",
+            draft=False,
+            auto_merge=False,
+        )
+
+    def merge(e: cli.StackEntry, head: str, *, verbose: bool) -> None:
+        merged[e.pr] = head
+
+    monkeypatch.setattr(cli, "merge_pr", merge)
+    monkeypatch.setattr(landing, "get_pr_status", status)
+    monkeypatch.setattr(landing, "pending_required_checks", lambda pr: [])
+    sleep = Mock()
+    monkeypatch.setattr(landing.time, "sleep", sleep)
+    cli.command_land_all(LANDING_ARGS, wait=5, retries=1)
+    assert merged == {e.pr: "a" * 40 for e in stack}
+    assert ("push", stack[1].pr) in events
+    sleep.assert_called_once_with(5)
+
+
 def test_land_retargets_the_new_bottom_pr_before_pushing_its_rebased_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -222,6 +265,36 @@ def test_merge_matches_the_checked_commit(monkeypatch: pytest.MonkeyPatch) -> No
     command = run.call_args.args[0]
     assert command[-2:] == ["--match-head-commit", "a" * 40]
     assert run.call_args.kwargs["quiet"] is True
+
+
+def test_rebase_returns_the_head_it_pushed(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(git_repo)
+    for key, value in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+    ]:
+        run_shell_command(["git", "config", key, value], quiet=True)
+    remote = git_repo.parent / "remote.git"
+    run_shell_command(["git", "clone", "--bare", git_repo, remote], quiet=True)
+    run_shell_command(["git", "remote", "add", "origin", remote], quiet=True)
+    run_shell_command(["git", "switch", "-c", "stack/1"], quiet=True)
+    (git_repo / "feature.txt").write_text("feature\n")
+    run_shell_command(["git", "add", "feature.txt"], quiet=True)
+    run_shell_command(["git", "commit", "-m", "Feature"], quiet=True)
+    run_shell_command(["git", "push", "origin", "stack/1"], quiet=True)
+    run_shell_command(["git", "switch", "main"], quiet=True)
+    run_shell_command(["git", "commit", "--allow-empty", "-m", "Up"], quiet=True)
+    run_shell_command(["git", "push", "origin", "main"], quiet=True)
+
+    pushed = cli.rebase_pr(stack_entry(1), "origin", "main", verbose=False)
+    run_shell_command(["git", "fetch", "origin"], quiet=True)
+    assert pushed == get_command_output(["git", "rev-parse", "origin/stack/1"])
+    assert get_command_output(["git", "rev-parse", f"{pushed}~1"]) == (
+        get_command_output(["git", "rev-parse", "origin/main"])
+    )
 
 
 def test_local_rebase_conflict_aborts_and_restores_original_branch(

@@ -139,9 +139,23 @@ def request_merge(
 
 
 def land_when_ready(
-    pr: str, target: str, merge: Callable[[str], None], *, wait: int, retries: int
+    pr: str,
+    target: str,
+    merge: Callable[[str], None],
+    *,
+    wait: int,
+    retries: int,
+    head: str | None = None,
 ) -> None:
-    """Poll checks, request a merge once ready, and wait until GitHub confirms it."""
+    """Poll checks, request a merge once ready, and wait until GitHub confirms it.
+
+    ``head`` is the commit just pushed to the PR, if any. GitHub reports a
+    pushed head some time after the push. Until it does, the PR's status
+    describes the previous head: after the PR below landed as a squash, that
+    head conflicts with the target, and a merge requested for it fails
+    because the branch moved. So nothing is checked or merged before GitHub
+    reports ``head``.
+    """
     if wait < 0 or retries < 0:
         raise ValueError("wait and retries must be nonnegative")
     requested = False
@@ -149,29 +163,34 @@ def land_when_ready(
         status = get_pr_status(pr)
         if status.state == "MERGED":
             return
-        check_landing_blockers(pr, status, target)
-        pending = pending_required_checks(pr)
-        requested = requested or status.auto_merge
-        if pending:
-            reason = "Waiting for required checks: " + ", ".join(pending)
-        elif status.mergeable == "UNKNOWN" or status.merge_state in {
-            "UNKNOWN",
-            "BLOCKED",
-        }:
-            reason = "Waiting for GitHub to report merge readiness"
-        elif requested:
-            reason = "Waiting for GitHub to finish merging"
+        if head is not None and status.head != head:
+            if status.state != "OPEN":
+                raise LandingError(f"Cannot land {pr}: PR is {status.state}.")
+            reason = f"Waiting for GitHub to report the pushed head {head[:12]}"
         else:
-            requested = request_merge(pr, target, status.head, merge)
-            latest = get_pr_status(pr)
-            if latest.state == "MERGED":
-                return
-            check_landing_blockers(pr, latest, target)
-            reason = (
-                "Waiting for GitHub to finish merging"
-                if requested
-                else "Retrying a temporary GitHub error"
-            )
+            check_landing_blockers(pr, status, target)
+            pending = pending_required_checks(pr)
+            requested = requested or status.auto_merge
+            if pending:
+                reason = "Waiting for required checks: " + ", ".join(pending)
+            elif status.mergeable == "UNKNOWN" or status.merge_state in {
+                "UNKNOWN",
+                "BLOCKED",
+            }:
+                reason = "Waiting for GitHub to report merge readiness"
+            elif requested:
+                reason = "Waiting for GitHub to finish merging"
+            else:
+                requested = request_merge(pr, target, status.head, merge)
+                latest = get_pr_status(pr)
+                if latest.state == "MERGED":
+                    return
+                check_landing_blockers(pr, latest, target)
+                reason = (
+                    "Waiting for GitHub to finish merging"
+                    if requested
+                    else "Retrying a temporary GitHub error"
+                )
         if attempt == retries:
             raise LandingError(
                 f"{reason}: {pr}. Stopped after {retries + 1} checks; "

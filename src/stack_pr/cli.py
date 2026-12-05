@@ -1361,7 +1361,12 @@ def command_submit(
 # ===----------------------------------------------------------------------=== #
 # LAND
 # ===----------------------------------------------------------------------=== #
-def rebase_pr(e: StackEntry, remote: str, target: str, *, verbose: bool) -> None:
+def rebase_pr(e: StackEntry, remote: str, target: str, *, verbose: bool) -> str:
+    """Rebase the PR's head branch onto ``remote/target`` and force-push it.
+
+    Returns:
+        The commit pushed as the PR's head.
+    """
     log(b("Rebasing ") + e.pprint(links=False), level=2)
     # Rebase the head branch to the most recent 'origin/main'
     run_shell_command(["git", "fetch", "--prune", remote], quiet=not verbose)
@@ -1403,6 +1408,7 @@ def rebase_pr(e: StackEntry, remote: str, target: str, *, verbose: bool) -> None
     run_shell_command(
         ["git", "push", remote, "-f", f"{e.head}:{e.head}"], quiet=not verbose
     )
+    return get_command_output(["git", "rev-parse", e.head])
 
 
 def land_pr(e: StackEntry, remote: str, target: str, *, verbose: bool) -> None:
@@ -1618,15 +1624,21 @@ def command_land_all(args: CommonArgs, *, wait: int, retries: int) -> None:
         run_shell_command(
             ["gh", "pr", "edit", e.pr, "-B", args.target], quiet=not args.verbose
         )
+        pushed = None
         if i > 0 or len(remaining) < len(st):
             log(h(f"Rebasing onto {args.remote}/{args.target}"), level=1)
-            rebase_pr(e, remote=args.remote, target=args.target, verbose=args.verbose)
+            pushed = rebase_pr(
+                e, remote=args.remote, target=args.target, verbose=args.verbose
+            )
+        # Right after the push, GitHub can still report the previous head (and
+        # its conflict with the target): wait until it reports the pushed one.
         land_when_ready(
             e.pr,
             args.target,
             partial(merge_pr, e, verbose=args.verbose),
             wait=wait,
             retries=retries,
+            head=pushed,
         )
 
     # All PRs have landed. Clean up local state.

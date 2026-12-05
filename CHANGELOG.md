@@ -1,5 +1,11 @@
 # Top of tree
 
+* `land-all` waits until GitHub reports the head it just pushed before it
+  checks or merges a rebased PR. Right after the push GitHub could still
+  report the previous head, which conflicts with the target once the PR below
+  landed as a squash: `land-all` stopped on that conflict, or asked GitHub to
+  merge the previous head and stopped on "Head branch was modified", once for
+  each PR of the stack.
 * `land` and `land-all` point a PR at the target branch before pushing its
   rebased head. Pushing first left GitHub reporting merge conflicts whenever
   the commit edits lines that the commit landed just before it added, which
